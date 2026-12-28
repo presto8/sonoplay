@@ -65,6 +65,7 @@ first time it's opened after upgrading.
 | Command | Description |
 | --- | --- |
 | `play <file-or-url>` | play a file/URL on the speaker (default if no command matches) |
+| `play -N` | replay the Nth most recent song in history, e.g. `-1` for the last |
 | `volume-up`, `up`, `u` | increase volume (`--step`, default 2) |
 | `volume-down`, `down`, `d` | decrease volume (`--step`, default 2) |
 | `mute-toggle`, `mute` | toggle mute state |
@@ -181,6 +182,24 @@ sonoplay history             # the last 20 plays, newest first
 sonoplay history --since today
 sonoplay history --top       # most-played songs, by play count
 ```
+
+Each row (other than `--top`) is labeled `-N`, and `play -N` replays that
+exact row: `-1` is the most recently played song, `-2` the one before
+that, and so on. If the song playing right now is also history's most
+recent row, it's labeled `now` instead, so the numbers always match what
+`play -N` will actually play:
+
+```
+sonoplay history
+#   -1   2026-03-02 15:04:05  Artist - Title
+#   -2   2026-03-01 20:11:02  Artist - Another Song
+sonoplay -1                  # replay the most recent song ("sonoplay play -1" also works)
+sonoplay play -2 --now       # replay the one before that, interrupting playback
+```
+
+Like a plain `play`, `-N` queues the song (or plays it immediately if
+nothing's currently playing); pass `--now` to always interrupt. A song
+replayed this way is itself recorded as a new play-history entry.
 
 A ♥ marks a song in the list that's also in your likes. `like --last`
 likes the most recent play in history that isn't the song currently

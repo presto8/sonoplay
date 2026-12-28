@@ -25,6 +25,11 @@
 //
 //	sonoplay play red.mp3
 //
+// A single argument of the form "-N" (e.g. "sonoplay -1") instead replays
+// the Nth most recent song in play history: "-1" is the most recent,
+// "-2" the one before that, and so on, skipping the song currently
+// playing (if any). See "sonoplay history -h" and "sonoplay play -h".
+//
 // Options (ip, base-url, dest-dir, step) can be set, in order of
 // precedence (highest first):
 //
@@ -1641,6 +1646,162 @@ func resolveSpotifyItem(arg string, acct spotifyAccount, acctErr error) (item pl
 	}, true, nil
 }
 
+// decodeStoredSpotifyLink recognizes uri as a Spotify link queued via
+// resolveSpotifyItem (see runPlay's single-Spotify-track-play recording
+// and isSingleSpotifyTrack), returning its share type and ID. Such a
+// URI has its "spotify:<type>:<id>" share link percent-encoded as part
+// of the URI itself (see spotifyEncodeURI), so this just percent-decodes
+// the whole thing and re-runs the same share-link pattern used to
+// recognize it the first time around (spotifyShareRe, via
+// parseSpotifyShareLink). Used by historyPlayItem to replay a
+// play-history row without trusting its stored URI's embedded
+// sid/sn/flags query parameters, which are tied to whatever Spotify
+// account was linked when the song was first played.
+func decodeStoredSpotifyLink(uri string) (shareType, id string, ok bool) {
+	if !strings.HasPrefix(uri, "x-sonos-spotify:") && !strings.HasPrefix(uri, "x-rincon-cpcontainer:") {
+		return "", "", false
+	}
+	decoded, err := url.QueryUnescape(uri)
+	if err != nil {
+		return "", "", false
+	}
+	return parseSpotifyShareLink(decoded)
+}
+
+// historyPlayItem builds the playItem needed to replay play p (a
+// play-history row selected by runPlayFromHistory, see
+// selectHistoryPlay). A Spotify track link (the only kind of
+// music-service item play history ever records - see
+// isSingleSpotifyTrack) is re-resolved fresh via the speaker's
+// currently linked Spotify account (see decodeStoredSpotifyLink),
+// rather than reusing p.URI's embedded account info verbatim, which may
+// be stale. Anything else (a plain file/URL) is replayed as-is.
+func historyPlayItem(ip string, p play) (playItem, error) {
+	shareType, id, ok := decodeStoredSpotifyLink(p.URI)
+	if !ok || shareType != "track" {
+		return playItem{URI: p.URI}, nil
+	}
+
+	acct, err := discoverSpotifyAccount(ip)
+	if err != nil {
+		return playItem{}, err
+	}
+	item, matched, err := resolveSpotifyItem(fmt.Sprintf("spotify:%s:%s", shareType, id), acct, nil)
+	if err != nil {
+		return playItem{}, err
+	}
+	if !matched {
+		// Shouldn't happen: decodeStoredSpotifyLink already confirmed
+		// this parses as a Spotify share link.
+		return playItem{URI: p.URI}, nil
+	}
+	return item, nil
+}
+
+// currentTrackURI best-effort returns the URI of whatever's loaded on
+// the speaker right now (state PLAYING, PAUSED_PLAYBACK, or
+// TRANSITIONING), or "" if nothing is, ip is unset, or any step fails -
+// used by "play -N" and 'history' to identify (and skip/label) the
+// current song without that ever being treated as fatal. Mirrors the
+// same best-effort pattern "like --last" uses to exclude the current
+// song from "the previous song" (see mostRecentPlay's excludeURI).
+func currentTrackURI(ip string) string {
+	if ip == "" {
+		return ""
+	}
+	state, err := getTransportState(ip)
+	if err != nil {
+		return ""
+	}
+	switch state {
+	case "PLAYING", "PAUSED_PLAYBACK", "TRANSITIONING":
+	default:
+		return ""
+	}
+	pos, err := getPositionInfo(ip)
+	if err != nil {
+		return ""
+	}
+	track, _ := parseDIDLItem(pos.TrackMetaData)
+	if track.URI != "" {
+		return track.URI
+	}
+	return pos.TrackURI
+}
+
+// historySelectorRe matches a bare "-N" play-history selector (N >= 1,
+// no leading zero), e.g. "-1", "-23" - see extractHistorySelector.
+var historySelectorRe = regexp.MustCompile(`^-([1-9][0-9]*)$`)
+
+// extractHistorySelector scans args for a single "-N" play-history
+// selector (see runPlay's usage text: it means "the Nth most recent song
+// in play history", e.g. "-1" for the most recent), pulling it out and
+// returning the remaining arguments for the caller to handle exactly as
+// before. It mirrors reorderArgsForFlags' own rules for telling a
+// flag's value apart from a positional argument (so e.g. "--db -1"
+// treats "-1" as --db's value, not a selector) and stops scanning at
+// "--" or the first "-"-prefixed token that isn't a flag fs knows about
+// (left in rest for fs.Parse to report as usual).
+//
+// found is false if no "-N" selector was present. err is non-nil only
+// if more than one was given (only one is ever meaningful).
+func extractHistorySelector(fs *flag.FlagSet, args []string) (n int, rest []string, found bool, err error) {
+	rest = make([]string, 0, len(args))
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+
+		if a == "--" {
+			rest = append(rest, args[i:]...)
+			break
+		}
+
+		if m := historySelectorRe.FindStringSubmatch(a); m != nil {
+			if found {
+				return 0, nil, false, fmt.Errorf("only one -N play-history selector may be given")
+			}
+			n, _ = strconv.Atoi(m[1])
+			found = true
+			continue
+		}
+
+		name, hasInlineValue := "", false
+		switch {
+		case strings.HasPrefix(a, "--"):
+			name = a[2:]
+		case strings.HasPrefix(a, "-") && a != "-":
+			name = a[1:]
+		default:
+			rest = append(rest, a)
+			continue
+		}
+		if eq := strings.IndexByte(name, '='); eq >= 0 {
+			name, hasInlineValue = name[:eq], true
+		}
+
+		if name == "h" || name == "help" {
+			rest = append(rest, a)
+			continue
+		}
+
+		f := fs.Lookup(name)
+		if f == nil {
+			rest = append(rest, args[i:]...)
+			break
+		}
+
+		rest = append(rest, a)
+		if !hasInlineValue {
+			if bf, ok := f.Value.(boolFlagValue); !ok || !bf.IsBoolFlag() {
+				if i+1 < len(args) {
+					i++
+					rest = append(rest, args[i])
+				}
+			}
+		}
+	}
+	return n, rest, found, nil
+}
+
 // boolFlagValue is satisfied by a flag.Value that opts into the flag
 // package's "-flag" (no following value) convenience syntax for
 // booleans - flag.FlagSet.Parse itself detects exactly this interface
@@ -1803,6 +1964,11 @@ func runPlay(args []string) {
 		fmt.Fprintf(os.Stderr, "treated as a 1-based position in the current queue (see '%s list'):\n", os.Args[0])
 		fmt.Fprintf(os.Stderr, "the speaker switches to its queue, jumps to that item, and plays it\n")
 		fmt.Fprintf(os.Stderr, "immediately.\n")
+		fmt.Fprintf(os.Stderr, "\nA single argument of the form \"-N\" (e.g. \"-1\") instead replays the\n")
+		fmt.Fprintf(os.Stderr, "Nth most recent song in play history (see '%s history -h'): \"-1\" is\n", os.Args[0])
+		fmt.Fprintf(os.Stderr, "the most recent, \"-2\" the one before that, and so on, skipping the\n")
+		fmt.Fprintf(os.Stderr, "song currently playing (if any) the same way 'like --last' does. It\n")
+		fmt.Fprintf(os.Stderr, "can't be combined with any other argument.\n")
 		fmt.Fprintf(os.Stderr, "\nArguments starting with \"@\" (e.g. \"@amazing grace\") are resolved the\n")
 		fmt.Fprintf(os.Stderr, "same way, but by searching the queue (see '%s find') rather than by\n", os.Args[0])
 		fmt.Fprintf(os.Stderr, "position. Several \"@...\" arguments narrow the search further rather\n")
@@ -1850,9 +2016,24 @@ func runPlay(args []string) {
 	now := fs.Bool("now", false, "play immediately, interrupting current playback, instead of enqueuing")
 	first := fs.Bool("first", false, "with an @pattern argument matching multiple tracks, play the first match instead of erroring")
 	dbFlag := fs.String("db", "", "override the play-history database path")
-	parseFlags(fs, args)
+
+	historyN, remainingArgs, historySelected, selErr := extractHistorySelector(fs, args)
+	if selErr != nil {
+		fmt.Fprintln(os.Stderr, "error:", selErr)
+		os.Exit(2)
+	}
+	parseFlags(fs, remainingArgs)
 
 	requireIP(fs, *ip)
+
+	if historySelected {
+		if fs.NArg() > 0 {
+			fmt.Fprintln(os.Stderr, "error: -N can't be combined with other arguments")
+			os.Exit(2)
+		}
+		runPlayFromHistory(*ip, *dbFlag, *now, historyN)
+		return
+	}
 
 	if fs.NArg() < 1 {
 		fs.Usage()
@@ -2044,6 +2225,115 @@ func runPlay(args []string) {
 		recordExplicitPlay(*dbFlag, items[0].URI, title, artist, album)
 	}
 	fmt.Printf("queued %d tracks and started playing from item %d\n", queuedCount, firstTrackNumber)
+}
+
+// runPlayFromHistory implements runPlay's "-N" form: play the Nth most
+// recent song recorded in play history (see historyLabels/
+// selectHistoryPlay in history.go), skipping any leading run of history
+// entries that are the song currently playing - the same adjustment
+// "like --last" makes - so "-1" always means the most recent DIFFERENT
+// song, never a no-op replay of what's already playing.
+func runPlayFromHistory(ip, dbFlagValue string, now bool, n int) {
+	db := openDBOrExit(dbFlagValue)
+	defer db.Close()
+
+	plays, err := listPlays(db, 0, time.Time{})
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "error:", err)
+		os.Exit(1)
+	}
+
+	currentURI := currentTrackURI(ip)
+	p, eligible, ok := selectHistoryPlay(plays, currentURI, n)
+	if !ok {
+		if eligible == 0 {
+			fmt.Fprintln(os.Stderr, "error: no play history yet")
+		} else {
+			fmt.Fprintf(os.Stderr, "error: play history only has %d song(s) (-1..-%d)\n", eligible, eligible)
+		}
+		os.Exit(1)
+	}
+
+	item, err := historyPlayItem(ip, p)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "error:", err)
+		os.Exit(1)
+	}
+
+	playHistorySelection(ip, item, p, now, dbFlagValue, n)
+}
+
+// historyPlaybackMetadata best-effort reads what the speaker is now
+// actually playing (see nowPlayingMetadata), falling back to p's own
+// stored title/artist/album (from when it was first played) if the
+// speaker reports nothing (e.g. a bare file with no tags) - the
+// historical record is still very likely accurate.
+func historyPlaybackMetadata(ip string, p play) (title, artist, album string) {
+	title, artist, album = nowPlayingMetadata(ip)
+	if title == "" && artist == "" && album == "" {
+		title, artist, album = p.Title, p.Artist, p.Album
+	}
+	return
+}
+
+// playHistorySelection queues/plays item (already resolved by
+// historyPlayItem for play-history row p) exactly like runPlay's
+// existing single-item paths: a plain URI (Metadata == "") plays
+// immediately unless something's already PLAYING (then it's queued
+// instead), while anything with Metadata (e.g. a re-resolved Spotify
+// track link) always goes through the play queue, since
+// SetAVTransportURI can't play a music-service item directly. now forces
+// immediate playback either way. On success, this is recorded as a new
+// play-history entry too - every successful "-N" replay is itself a
+// deliberate "played this song right now", same as "play <file>". n is
+// used only for the printed message (e.g. "playing history item -2").
+func playHistorySelection(ip string, item playItem, p play, now bool, dbFlagValue string, n int) {
+	label := formatTrack(queueTrack{Title: p.Title, Artist: p.Artist, Album: p.Album, URI: item.URI})
+
+	if item.Metadata == "" {
+		uri := item.URI
+		if !now {
+			if state, err := getTransportState(ip); err == nil && state == "PLAYING" {
+				_, newLength, err := addURIToQueue(ip, uri, false)
+				if err != nil {
+					fmt.Fprintln(os.Stderr, "error:", err)
+					os.Exit(1)
+				}
+				fmt.Printf("speaker is already playing; queued history item -%d: %s (queue length: %d)\n", n, label, newLength)
+				return
+			}
+		}
+		if err := playURI(ip, uri); err != nil {
+			fmt.Fprintln(os.Stderr, "error:", err)
+			os.Exit(1)
+		}
+		title, artist, album := historyPlaybackMetadata(ip, p)
+		recordExplicitPlay(dbFlagValue, uri, title, artist, album)
+		fmt.Printf("playing history item -%d: %s\n", n, formatTrack(queueTrack{Title: title, Artist: artist, Album: album}))
+		return
+	}
+
+	playImmediately := now
+	if !playImmediately {
+		state, err := getTransportState(ip)
+		playImmediately = err != nil || state != "PLAYING"
+	}
+	firstNum, newLength, err := addItemToQueue(ip, item, false)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "error:", err)
+		os.Exit(1)
+	}
+	if !playImmediately {
+		fmt.Printf("speaker is already playing; queued history item -%d: %s (queue length: %d)\n", n, label, newLength)
+		return
+	}
+	if err := playQueueIndex(ip, firstNum); err != nil {
+		fmt.Fprintln(os.Stderr, "error:", err)
+		os.Exit(1)
+	}
+	title, artist, album := historyPlaybackMetadata(ip, p)
+	recordExplicitPlay(dbFlagValue, item.URI, title, artist, album)
+	fmt.Printf("playing history item -%d: %s\n", n, formatTrack(queueTrack{Title: title, Artist: artist, Album: album}))
 }
 
 // isSingleSpotifyTrack reports whether items is exactly one playItem
@@ -3164,14 +3454,7 @@ func runLike(args []string) {
 		// so it can be excluded from "the previous song" - if this
 		// fails for any reason, just proceed without excluding
 		// anything, rather than failing --last entirely over it.
-		currentURI := ""
-		if pos, err := getPositionInfo(*ip); err == nil {
-			track, _ := parseDIDLItem(pos.TrackMetaData)
-			if track.URI == "" {
-				track.URI = pos.TrackURI
-			}
-			currentURI = track.URI
-		}
+		currentURI := currentTrackURI(*ip)
 		p, ok, err := mostRecentPlay(db, currentURI)
 		if err != nil {
 			fmt.Fprintln(os.Stderr, "error:", err)
@@ -3475,14 +3758,15 @@ func likedURISet(db *sql.DB) (map[string]bool, error) {
 	return liked, nil
 }
 
-// historyPlayLine renders one listPlays row for "history": a ♥ marker if
-// the song is liked, when it was played, and the track itself.
-func historyPlayLine(p play, liked bool) string {
+// historyPlayLine renders one listPlays row for "history": its "-N" (or
+// "now") label (see historyLabels), a ♥ marker if the song is liked,
+// when it was played, and the track itself.
+func historyPlayLine(p play, label string, liked bool) string {
 	marker := "  "
 	if liked {
 		marker = "♥ "
 	}
-	return fmt.Sprintf("%s%s  %s", marker, p.PlayedAt.Local().Format("2006-01-02 15:04:05"),
+	return fmt.Sprintf("%-4s %s%s  %s", label, marker, p.PlayedAt.Local().Format("2006-01-02 15:04:05"),
 		formatTrack(queueTrack{Title: p.Title, Artist: p.Artist, Album: p.Album}))
 }
 
@@ -3524,27 +3808,37 @@ func parseSinceFlag(s string) (time.Time, error) {
 func runHistory(args []string) {
 	fs := flag.NewFlagSet("history", flag.ExitOnError)
 	fs.Usage = func() {
-		fmt.Fprintf(os.Stderr, "usage: %s history [--db <path>] [-n <count>|--all] [--since <when>] [--top]\n", os.Args[0])
+		fmt.Fprintf(os.Stderr, "usage: %s history [--db <path>] [--ip <speaker-ip>] [-n <count>|--all] [--since <when>] [--top]\n", os.Args[0])
 		fmt.Fprintf(os.Stderr, "\nShows songs recorded by '%s play' (most recently played first) - only\n", os.Args[0])
 		fmt.Fprintf(os.Stderr, "a single song explicitly started playing right now is ever recorded;\n")
 		fmt.Fprintf(os.Stderr, "see '%s play -h' for exactly what that covers and what's excluded.\n", os.Args[0])
 		fmt.Fprintf(os.Stderr, "A ♥ marks a song that's also in your likes (see '%s likes').\n", os.Args[0])
+		fmt.Fprintf(os.Stderr, "\nEach row (other than --top) is labeled \"-N\": '%s play -N' replays\n", os.Args[0])
+		fmt.Fprintf(os.Stderr, "that exact row - \"-1\" for the most recently played song, \"-2\" for the\n")
+		fmt.Fprintf(os.Stderr, "one before that, and so on. If the song currently playing (per --ip)\n")
+		fmt.Fprintf(os.Stderr, "is also history's most recent row(s), those are labeled \"now\" instead,\n")
+		fmt.Fprintf(os.Stderr, "so the numbers always match what '%s play -N' will actually play; if\n", os.Args[0])
+		fmt.Fprintf(os.Stderr, "--ip isn't set (or the speaker can't be reached), rows are simply\n")
+		fmt.Fprintf(os.Stderr, "numbered without that adjustment.\n")
 		fmt.Fprintf(os.Stderr, "\n  -n, --count <n>  how many plays to show (default 20)\n")
 		fmt.Fprintf(os.Stderr, "  --all            show all plays, ignoring --count\n")
 		fmt.Fprintf(os.Stderr, "  --since <when>   only plays at/after <when>: \"today\", a date like\n")
 		fmt.Fprintf(os.Stderr, "                   \"2026-01-02\", or a duration like \"24h\" (ago)\n")
 		fmt.Fprintf(os.Stderr, "  --top            show the most-played songs (with play counts)\n")
-		fmt.Fprintf(os.Stderr, "                   instead of a chronological list; --count/--all\n")
-		fmt.Fprintf(os.Stderr, "                   still apply, --since does not\n")
+		fmt.Fprintf(os.Stderr, "                   instead of a chronological list (unlabeled, no\n")
+		fmt.Fprintf(os.Stderr, "                   \"-N\"); --count/--all still apply, --since does not\n")
 		fmt.Fprintf(os.Stderr, "\nExamples:\n")
 		fmt.Fprintf(os.Stderr, "  %s history\n", os.Args[0])
 		fmt.Fprintf(os.Stderr, "  %s history --since today\n", os.Args[0])
 		fmt.Fprintf(os.Stderr, "  %s history --top\n", os.Args[0])
+		fmt.Fprintf(os.Stderr, "  %s play -1     # replay history's \"-1\" row\n", os.Args[0])
 		fmt.Fprintf(os.Stderr, "\nEach option falls back, in order: flag > env var > config file:\n")
-		fmt.Fprintf(os.Stderr, "  --db  SONOS_DB  db\n\n")
+		fmt.Fprintf(os.Stderr, "  --ip  SONOS_SPEAKER_IP  ip        (only used to label the \"now\" row)\n")
+		fmt.Fprintf(os.Stderr, "  --db  SONOS_DB          db\n\n")
 		fs.PrintDefaults()
 	}
 
+	ip := fs.String("ip", firstNonEmpty(os.Getenv("SONOS_SPEAKER_IP"), cfg.IP), `speaker IP address (only used to label the "now" row)`)
 	dbFlag := fs.String("db", "", "override the play-history database path")
 	var count int
 	var all, top bool
@@ -3592,17 +3886,30 @@ func runHistory(args []string) {
 		return
 	}
 
-	plays, err := listPlays(db, limit, sinceTime)
+	// Fetch (and label) the FULL history, unfiltered by --since/--count,
+	// so each row's "-N" label always reflects its true position in all
+	// of history - matching exactly what "play -N" would select -
+	// regardless of how much of it is actually displayed below.
+	allPlays, err := listPlays(db, 0, time.Time{})
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "error:", err)
 		os.Exit(1)
 	}
-	if len(plays) == 0 {
-		fmt.Println("no plays recorded yet")
-		return
+	labels := historyLabels(allPlays, currentTrackURI(*ip))
+
+	shown := 0
+	for i, p := range allPlays {
+		if !sinceTime.IsZero() && p.PlayedAt.Before(sinceTime) {
+			continue
+		}
+		fmt.Println(historyPlayLine(p, labels[i], liked[p.URI]))
+		shown++
+		if limit > 0 && shown >= limit {
+			break
+		}
 	}
-	for _, p := range plays {
-		fmt.Println(historyPlayLine(p, liked[p.URI]))
+	if shown == 0 {
+		fmt.Println("no plays recorded yet")
 	}
 }
 
@@ -3611,6 +3918,7 @@ func printTopUsage() {
 	fmt.Fprintln(os.Stderr, "Commands:")
 	for _, c := range [][2]string{
 		{"play <file-path-or-url>", "play a file/URL on the speaker (default if no command matches)"},
+		{"play -N", "replay the Nth most recent song in history, e.g. -1 for the last"},
 		{"volume-up, up, u", "increase volume (--step, default 2)"},
 		{"volume-down, down, d", "decrease volume (--step, default 2)"},
 		{"mute-toggle, mute", "toggle mute state"},
