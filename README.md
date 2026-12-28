@@ -74,6 +74,7 @@ first time it's opened after upgrading.
 | `list`, `ls` | list the current play queue (`-a`/`--all` for the full list) |
 | `find`, `f` | search the queue by title/artist/album/file name |
 | `remove`, `rm` | remove tracks from the play queue (e.g. `rm 1 5 9`, `rm 1-9`, `rm @amazing`) |
+| `clear` | clear the entire play queue |
 | `bump`, `up-next` | move matched/selected tracks to play right after the current track |
 | `like` | like the current track, matched/selected queue tracks, or `--last` played |
 | `unlike` | remove the current or matched/selected tracks from likes |

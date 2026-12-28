@@ -2,7 +2,10 @@ package main
 
 import (
 	"flag"
+	"io"
+	"net/http"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 )
@@ -1076,6 +1079,74 @@ func TestTopPlayedLine(t *testing.T) {
 		want := "\u2665  5x  John Newton - Amazing Grace"
 		if got != want {
 			t.Errorf("topPlayedLine(_, true) = %q, want %q", got, want)
+		}
+	})
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
+
+func TestRemoveAllTracksFromQueue(t *testing.T) {
+	origTransport := http.DefaultClient.Transport
+	t.Cleanup(func() {
+		http.DefaultClient.Transport = origTransport
+	})
+
+	t.Run("sends RemoveAllTracksFromQueue SOAP request", func(t *testing.T) {
+		var gotURL, gotAction, gotBody string
+		http.DefaultClient.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			gotURL = r.URL.String()
+			gotAction = r.Header.Get("SOAPAction")
+			b, err := io.ReadAll(r.Body)
+			if err != nil {
+				t.Fatalf("read request body: %v", err)
+			}
+			gotBody = string(b)
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Body:       io.NopCloser(strings.NewReader("<s:Envelope/>")),
+				Header:     make(http.Header),
+			}, nil
+		})
+
+		if err := removeAllTracksFromQueue("192.168.1.50"); err != nil {
+			t.Fatalf("removeAllTracksFromQueue() error = %v", err)
+		}
+
+		wantURL := "http://192.168.1.50:1400/MediaRenderer/AVTransport/Control"
+		if gotURL != wantURL {
+			t.Errorf("URL = %q, want %q", gotURL, wantURL)
+		}
+		wantAction := `"urn:schemas-upnp-org:service:AVTransport:1#RemoveAllTracksFromQueue"`
+		if gotAction != wantAction {
+			t.Errorf("SOAPAction = %q, want %q", gotAction, wantAction)
+		}
+		if !strings.Contains(gotBody, `<u:RemoveAllTracksFromQueue xmlns:u="urn:schemas-upnp-org:service:AVTransport:1">`) {
+			t.Errorf("body missing RemoveAllTracksFromQueue element: %s", gotBody)
+		}
+		if !strings.Contains(gotBody, `<InstanceID>0</InstanceID>`) {
+			t.Errorf("body missing InstanceID 0: %s", gotBody)
+		}
+	})
+
+	t.Run("returns error on HTTP failure", func(t *testing.T) {
+		http.DefaultClient.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusInternalServerError,
+				Body:       io.NopCloser(strings.NewReader("UPnP error 501")),
+				Header:     make(http.Header),
+			}, nil
+		})
+
+		err := removeAllTracksFromQueue("192.168.1.50")
+		if err == nil {
+			t.Fatal("expected error, got nil")
+		}
+		if !strings.Contains(err.Error(), "RemoveAllTracksFromQueue") {
+			t.Errorf("error = %q, want mention of RemoveAllTracksFromQueue", err.Error())
 		}
 	})
 }
