@@ -10,9 +10,13 @@ control work without a cloud account.
 go install github.com/presto8/sonoplay/cmd/sonoplay@latest
 ```
 
-The repo also includes a [devenv](https://devenv.sh/)-based dev shell
-(`devenv.nix` / `devenv.yaml`) for contributors who use Nix. It provides a
-`build` script equivalent to:
+Or with Nix (`flake.nix`):
+
+```
+nix run github:presto8/sonoplay
+```
+
+For development, `nix develop` provides a Go + Git shell, or build directly with:
 
 ```
 CGO_ENABLED=0 go build -ldflags="-s -w" -o bin/sonoplay ./cmd/sonoplay
