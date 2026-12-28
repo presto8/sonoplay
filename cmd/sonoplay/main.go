@@ -10,6 +10,7 @@
 //	sonoplay toggle      [--ip <ip>]
 //	sonoplay list        [--ip <ip>]
 //	sonoplay remove      [--ip <ip>] <selector> [<selector> ...]
+//	sonoplay clear       [--ip <ip>]
 //	sonoplay find        [--ip <ip>] <word> [<word> ...]
 //	sonoplay bump        [--ip <ip>] <selector> [<selector> ...]
 //	sonoplay like        [--ip <ip>] [--db <path>] [<selector> ...]
@@ -446,6 +447,11 @@ func removeTrackRangeFromQueue(ip string, startingIndex, numberOfTracks int) err
       <StartingIndex>%d</StartingIndex>
       <NumberOfTracks>%d</NumberOfTracks>`, startingIndex, numberOfTracks)
 	return avTransportCall(ip, "RemoveTrackRangeFromQueue", body)
+}
+
+// removeAllTracksFromQueue clears every track from the speaker's play queue.
+func removeAllTracksFromQueue(ip string) error {
+	return avTransportCall(ip, "RemoveAllTracksFromQueue", `<InstanceID>0</InstanceID>`)
 }
 
 // reorderTrackRangeInQueue moves a contiguous range of numberOfTracks
@@ -2805,6 +2811,34 @@ func runRemove(args []string) {
 	fmt.Printf("removed %d track(s)\n", removed)
 }
 
+func runClear(args []string) {
+	fs := flag.NewFlagSet("clear", flag.ExitOnError)
+	fs.Usage = func() {
+		fmt.Fprintf(os.Stderr, "usage: %s clear [--ip <speaker-ip>]\n", os.Args[0])
+		fmt.Fprintf(os.Stderr, "\nClears all tracks from the current play queue.\n")
+		fmt.Fprintf(os.Stderr, "\nEach option falls back, in order: flag > env var > config file:\n")
+		fmt.Fprintf(os.Stderr, "  --ip  SONOS_SPEAKER_IP  ip\n\n")
+		fs.PrintDefaults()
+	}
+
+	ip := fs.String("ip", firstNonEmpty(os.Getenv("SONOS_SPEAKER_IP"), cfg.IP), "speaker IP address")
+	fs.Parse(args)
+
+	requireIP(fs, *ip)
+
+	if fs.NArg() > 0 {
+		fmt.Fprintln(os.Stderr, "error: clear takes no positional arguments (use 'remove' to remove specific tracks)")
+		fs.Usage()
+		os.Exit(2)
+	}
+
+	if err := removeAllTracksFromQueue(*ip); err != nil {
+		fmt.Fprintln(os.Stderr, "error:", err)
+		os.Exit(1)
+	}
+	fmt.Println("queue cleared")
+}
+
 // bumpTargets resolves which tracks runBump needs to move: every
 // position in selected except currentPosition itself (which is already
 // "now", not "next", so it's silently dropped rather than moved),
@@ -3926,6 +3960,7 @@ func printTopUsage() {
 		{"mute-off", "unmute the speaker"},
 		{"list, ls", "list the current play queue (-a/--all for the full list)"},
 		{"remove, rm", "remove tracks from the play queue (e.g. \"rm 1 5 9\", \"rm 1-9\")"},
+		{"clear", "clear the entire play queue"},
 		{"find, f", "search the queue by title/artist/album/file name"},
 		{"bump, up-next", "move matched/selected tracks to play right after the current track"},
 		{"like", "like the current track, or matched/selected queue tracks"},
@@ -3975,6 +4010,8 @@ func main() {
 		runList(os.Args[2:])
 	case "remove", "rm":
 		runRemove(os.Args[2:])
+	case "clear":
+		runClear(os.Args[2:])
 	case "find", "f":
 		runFind(os.Args[2:])
 	case "bump", "up-next":
