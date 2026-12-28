@@ -3215,7 +3215,7 @@ func runAgain(args []string) {
 
 	ip := fs.String("ip", firstNonEmpty(os.Getenv("SONOS_SPEAKER_IP"), cfg.IP), "speaker IP address")
 	dbFlag := fs.String("db", "", "override the play-history database path")
-	fs.Parse(args)
+	parseFlags(fs, args)
 
 	requireIP(fs, *ip)
 
