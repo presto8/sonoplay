@@ -1,6 +1,7 @@
 package main
 
 import (
+	"flag"
 	"reflect"
 	"testing"
 	"time"
@@ -457,6 +458,53 @@ func TestClassifyPlayArgs(t *testing.T) {
 			if selector != c.wantSelector || mixed != c.wantMixed {
 				t.Errorf("classifyPlayArgs(%v) = (selector=%v, mixed=%v), want (selector=%v, mixed=%v)",
 					c.args, selector, mixed, c.wantSelector, c.wantMixed)
+			}
+		})
+	}
+}
+
+// newTestFlagSet builds a flag.FlagSet with a representative mix of flag
+// kinds (a string flag with a long and short name sharing one variable,
+// like --yes/-y elsewhere in this codebase, and a plain bool flag) for
+// reorderArgsForFlags tests to exercise against.
+func newTestFlagSet() *flag.FlagSet {
+	fs := flag.NewFlagSet("test", flag.ContinueOnError)
+	fs.String("ip", "", "ip")
+	fs.String("db", "", "db")
+	var yes bool
+	fs.BoolVar(&yes, "yes", false, "yes")
+	fs.BoolVar(&yes, "y", false, "yes")
+	fs.Bool("now", false, "now")
+	return fs
+}
+
+func TestReorderArgsForFlags(t *testing.T) {
+	cases := []struct {
+		name string
+		args []string
+		want []string
+	}{
+		{"empty", nil, nil},
+		{"no flags", []string{"foo", "bar"}, []string{"foo", "bar"}},
+		{"flags already in front, unchanged", []string{"--ip", "1.2.3.4", "--now", "foo"}, []string{"--ip", "1.2.3.4", "--now", "foo"}},
+		{"trailing bool flag moves to front", []string{"foo", "--now"}, []string{"--now", "foo"}},
+		{"trailing value flag (separate value) moves to front with its value", []string{"foo", "--ip", "1.2.3.4"}, []string{"--ip", "1.2.3.4", "foo"}},
+		{"trailing value flag (inline =) moves to front", []string{"foo", "--ip=1.2.3.4"}, []string{"--ip=1.2.3.4", "foo"}},
+		{"short bool alias moves to front", []string{"foo", "-y"}, []string{"-y", "foo"}},
+		{"single-dash form of a long flag moves to front", []string{"foo", "-now"}, []string{"-now", "foo"}},
+		{"interspersed flags and positionals reorder, preserving each group's relative order", []string{"foo", "--now", "bar", "--ip", "1.2.3.4", "baz"}, []string{"--now", "--ip", "1.2.3.4", "foo", "bar", "baz"}},
+		{"unrecognized flag stops reordering, rest untouched", []string{"foo", "-weird", "--now"}, []string{"foo", "-weird", "--now"}},
+		{"unrecognized flag as the very first token: nothing reordered", []string{"-weird", "foo"}, []string{"-weird", "foo"}},
+		{"bare -- stops reordering, rest (including it) untouched", []string{"foo", "--", "--now"}, []string{"foo", "--", "--now"}},
+		{"trailing -h moves to front despite not being a registered flag", []string{"foo", "-h"}, []string{"-h", "foo"}},
+		{"trailing --help moves to front despite not being a registered flag", []string{"foo", "--help"}, []string{"--help", "foo"}},
+		{"lone dash (stdin convention) is positional, not a flag", []string{"-", "--now"}, []string{"--now", "-"}},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			got := reorderArgsForFlags(newTestFlagSet(), c.args)
+			if !reflect.DeepEqual(got, c.want) && !(len(got) == 0 && len(c.want) == 0) {
+				t.Errorf("reorderArgsForFlags(%v) = %v, want %v", c.args, got, c.want)
 			}
 		})
 	}

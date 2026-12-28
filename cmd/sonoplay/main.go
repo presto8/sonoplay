@@ -1641,6 +1641,105 @@ func resolveSpotifyItem(arg string, acct spotifyAccount, acctErr error) (item pl
 	}, true, nil
 }
 
+// boolFlagValue is satisfied by a flag.Value that opts into the flag
+// package's "-flag" (no following value) convenience syntax for
+// booleans - flag.FlagSet.Parse itself detects exactly this interface
+// internally (see the flag package's source) to decide whether a flag
+// needs a following argument; reorderArgsForFlags needs the same answer
+// for the same reason: to know whether to carry an extra token along
+// when moving a flag earlier in the argument list.
+type boolFlagValue interface {
+	flag.Value
+	IsBoolFlag() bool
+}
+
+// reorderArgsForFlags rearranges args so that every flag registered on
+// fs ends up before all positional arguments, wherever it actually
+// appeared, then returns the result for fs.Parse to consume as usual.
+//
+// This compensates for flag.FlagSet.Parse's own behavior: it stops
+// looking for flags at the first non-flag argument (see the flag
+// package's docs), so e.g. "sonoplay play foo.mp3 --now" would
+// otherwise silently treat "--now" as a second file to play rather than
+// a flag. parseFlags (below) is what run* commands actually call;
+// reorderArgsForFlags is just the part of that worth testing on its
+// own.
+//
+// Only genuinely recognized flags (per fs.Lookup) are moved - as soon
+// as a "-"-prefixed token isn't a registered flag (or -h/--help, see
+// below), everything from that point on, including it, is left exactly
+// where it is, letting fs.Parse apply its normal rules (and normal
+// error messages) to the remainder. This keeps a stray "-"-prefixed
+// positional argument (e.g. a file genuinely named "-weird.mp3", or an
+// unrecognized flag typo) from being silently reinterpreted - it's
+// treated exactly as it would be without reordering at all.
+//
+// -h/--help are special-cased to always move to the front even though
+// neither is ever registered as an actual flag on fs: the flag package
+// recognizes both internally (triggering fs.Usage()) but only while
+// still actively scanning for flags, so without this a trailing
+// "sonoplay play foo.mp3 -h" wouldn't show help.
+//
+// A bare "--" (the flag package's own end-of-flags marker) is left
+// exactly where it is and ends reordering from that point, so
+// explicitly stopping flag parsing still works as expected.
+func reorderArgsForFlags(fs *flag.FlagSet, args []string) []string {
+	var flags, rest []string
+	for i := 0; i < len(args); i++ {
+		a := args[i]
+
+		if a == "--" {
+			rest = append(rest, args[i:]...)
+			break
+		}
+
+		name, hasInlineValue := "", false
+		switch {
+		case strings.HasPrefix(a, "--"):
+			name = a[2:]
+		case strings.HasPrefix(a, "-") && a != "-":
+			name = a[1:]
+		default:
+			rest = append(rest, a)
+			continue
+		}
+		if eq := strings.IndexByte(name, '='); eq >= 0 {
+			name, hasInlineValue = name[:eq], true
+		}
+
+		if name == "h" || name == "help" {
+			flags = append(flags, a)
+			continue
+		}
+
+		f := fs.Lookup(name)
+		if f == nil {
+			rest = append(rest, args[i:]...)
+			break
+		}
+
+		flags = append(flags, a)
+		if !hasInlineValue {
+			if bf, ok := f.Value.(boolFlagValue); !ok || !bf.IsBoolFlag() {
+				if i+1 < len(args) {
+					i++
+					flags = append(flags, args[i])
+				}
+			}
+		}
+	}
+	return append(flags, rest...)
+}
+
+// parseFlags reorders args (see reorderArgsForFlags) so that flags work
+// no matter where they appear on the command line - before, after, or
+// interspersed with positional arguments - then parses the result with
+// fs. Every run* command uses this instead of calling fs.Parse
+// directly.
+func parseFlags(fs *flag.FlagSet, args []string) {
+	fs.Parse(reorderArgsForFlags(fs, args))
+}
+
 func requireIP(fs *flag.FlagSet, ip string) {
 	if ip == "" {
 		fmt.Fprintln(os.Stderr, "error: speaker IP not set; pass --ip, set SONOS_SPEAKER_IP, or add it to the config file")
@@ -1751,7 +1850,7 @@ func runPlay(args []string) {
 	now := fs.Bool("now", false, "play immediately, interrupting current playback, instead of enqueuing")
 	first := fs.Bool("first", false, "with an @pattern argument matching multiple tracks, play the first match instead of erroring")
 	dbFlag := fs.String("db", "", "override the play-history database path")
-	fs.Parse(args)
+	parseFlags(fs, args)
 
 	requireIP(fs, *ip)
 
@@ -2024,7 +2123,7 @@ func runVolume(name string, args []string, sign int) {
 
 	ip := fs.String("ip", firstNonEmpty(os.Getenv("SONOS_SPEAKER_IP"), cfg.IP), "speaker IP address")
 	step := fs.Int("step", defaultStep, "volume step size")
-	fs.Parse(args)
+	parseFlags(fs, args)
 
 	requireIP(fs, *ip)
 
@@ -2065,7 +2164,7 @@ func runMute(name string, args []string, action string) {
 	}
 
 	ip := fs.String("ip", firstNonEmpty(os.Getenv("SONOS_SPEAKER_IP"), cfg.IP), "speaker IP address")
-	fs.Parse(args)
+	parseFlags(fs, args)
 
 	requireIP(fs, *ip)
 
@@ -2235,7 +2334,7 @@ func runList(args []string) {
 	var all bool
 	fs.BoolVar(&all, "all", false, "show the entire queue, even if it doesn't fit the terminal")
 	fs.BoolVar(&all, "a", false, "shorthand for --all")
-	fs.Parse(args)
+	parseFlags(fs, args)
 
 	requireIP(fs, *ip)
 
@@ -2353,7 +2452,7 @@ func runRemove(args []string) {
 	var yes bool
 	fs.BoolVar(&yes, "yes", false, "don't require confirmation when an @pattern selector matches multiple tracks")
 	fs.BoolVar(&yes, "y", false, "shorthand for --yes")
-	fs.Parse(args)
+	parseFlags(fs, args)
 
 	requireIP(fs, *ip)
 
@@ -2473,7 +2572,7 @@ func runBump(args []string) {
 	var yes bool
 	fs.BoolVar(&yes, "yes", false, "don't require confirmation when an @pattern selector matches multiple tracks")
 	fs.BoolVar(&yes, "y", false, "shorthand for --yes")
-	fs.Parse(args)
+	parseFlags(fs, args)
 
 	requireIP(fs, *ip)
 
@@ -2636,7 +2735,7 @@ func runFind(args []string) {
 	var numbersOnly bool
 	fs.BoolVar(&numbersOnly, "numbers-only", false, "print only the matching 1-based positions, one per line")
 	fs.BoolVar(&numbersOnly, "n", false, "shorthand for --numbers-only")
-	fs.Parse(args)
+	parseFlags(fs, args)
 
 	requireIP(fs, *ip)
 
@@ -2709,7 +2808,7 @@ func runStatus(args []string) {
 	}
 
 	ip := fs.String("ip", firstNonEmpty(os.Getenv("SONOS_SPEAKER_IP"), cfg.IP), "speaker IP address")
-	fs.Parse(args)
+	parseFlags(fs, args)
 
 	requireIP(fs, *ip)
 
@@ -2766,7 +2865,7 @@ func runSkip(name string, args []string, skip func(ip string) error) {
 	}
 
 	ip := fs.String("ip", firstNonEmpty(os.Getenv("SONOS_SPEAKER_IP"), cfg.IP), "speaker IP address")
-	fs.Parse(args)
+	parseFlags(fs, args)
 
 	requireIP(fs, *ip)
 
@@ -2878,7 +2977,7 @@ func runStop(args []string) {
 	}
 
 	ip := fs.String("ip", firstNonEmpty(os.Getenv("SONOS_SPEAKER_IP"), cfg.IP), "speaker IP address")
-	fs.Parse(args)
+	parseFlags(fs, args)
 
 	requireIP(fs, *ip)
 
@@ -3047,7 +3146,7 @@ func runLike(args []string) {
 	fs.BoolVar(&yes, "yes", false, "don't require confirmation when an @pattern selector matches multiple tracks")
 	fs.BoolVar(&yes, "y", false, "shorthand for --yes")
 	fs.BoolVar(&last, "last", false, "like the previous song from play history, instead of what's currently playing or a selector")
-	fs.Parse(args)
+	parseFlags(fs, args)
 
 	requireIP(fs, *ip)
 
@@ -3149,7 +3248,7 @@ func runUnlike(args []string) {
 	var yes bool
 	fs.BoolVar(&yes, "yes", false, "don't require confirmation when an @pattern selector matches multiple tracks")
 	fs.BoolVar(&yes, "y", false, "shorthand for --yes")
-	fs.Parse(args)
+	parseFlags(fs, args)
 
 	requireIP(fs, *ip)
 
@@ -3250,7 +3349,7 @@ func runLikes(args []string) {
 	fs.BoolVar(&history, "history", false, "show every like event instead of one row per song")
 	fs.BoolVar(&play, "play", false, "queue and play every liked song")
 	fs.BoolVar(&now, "now", false, "with --play, play immediately instead of appending to the queue")
-	fs.Parse(args)
+	parseFlags(fs, args)
 
 	if history && play {
 		fmt.Fprintln(os.Stderr, "error: --history and --play can't be combined")
@@ -3455,7 +3554,7 @@ func runHistory(args []string) {
 	fs.BoolVar(&all, "all", false, "show all plays, ignoring --count")
 	fs.BoolVar(&top, "top", false, "show the most-played songs instead of a chronological list")
 	fs.StringVar(&since, "since", "", `only plays at/after this time: "today", a date, or a duration like "24h"`)
-	fs.Parse(args)
+	parseFlags(fs, args)
 
 	sinceTime, err := parseSinceFlag(since)
 	if err != nil {

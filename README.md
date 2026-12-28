@@ -88,6 +88,10 @@ Run `sonoplay <command> -h` for full per-command help, including flags
 and selector syntax. A bare `sonoplay <file-or-url>` is shorthand for
 `sonoplay play <file-or-url>`.
 
+Flags can go anywhere on the command line, not just before positional
+arguments: `sonoplay play --first @amazing` and
+`sonoplay play @amazing --first` both work the same way.
+
 ### Searching the queue
 
 `find` searches the queue by title, artist, album, or file name (every
