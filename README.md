@@ -81,6 +81,7 @@ first time it's opened after upgrading.
 | `status`, `s` | show transport state, volume, and now playing |
 | `next`, `n` | skip to the next track |
 | `prev`, `previous`, `p` | skip to the previous track |
+| `again` | play the track right before the current one in the queue, immediately |
 | `stop` | stop playback |
 
 Run `sonoplay <command> -h` for full per-command help, including flags
@@ -185,6 +186,24 @@ playing - handy right after skipping a track you want to keep:
 sonoplay next
 sonoplay like --last
 ```
+
+`again` plays the track right before the current one in the queue,
+immediately, interrupting whatever's playing now - handy to undo an
+accidental `next`, or to repeat a song you just skipped past:
+
+```
+sonoplay again
+```
+
+Unlike `prev`/`previous` (the speaker's own "go back" action), which on
+real Sonos firmware restarts the current track instead of truly going
+back once playback has progressed a few seconds, `again` unconditionally
+jumps to the previous queue position. It deliberately doesn't use the
+play-history database above: that log only has songs explicitly started
+one at a time, never ones reached by `next`/auto-advance/the Sonos app,
+so "the most recent play in history" can be several real tracks behind
+the current one - reading the speaker's own queue position instead is
+always accurate regardless of how playback got to the current track.
 
 ## Spotify share links
 
