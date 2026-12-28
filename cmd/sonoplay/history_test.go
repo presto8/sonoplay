@@ -3,6 +3,7 @@ package main
 import (
 	"database/sql"
 	"path/filepath"
+	"reflect"
 	"testing"
 	"time"
 )
@@ -199,6 +200,119 @@ func TestMostRecentPlay(t *testing.T) {
 		}
 		if p.URI != "first" {
 			t.Errorf("mostRecentPlay(excludeURI=%q) URI = %q, want %q", "second", p.URI, "first")
+		}
+	})
+}
+
+// testPlays builds n plays (newest-first, like listPlays returns), with
+// URIs "p0", "p1", ... "p(n-1)" where p0 is the most recent.
+func testPlays(n int) []play {
+	base := time.Date(2024, 1, 1, 0, 0, 0, 0, time.UTC)
+	plays := make([]play, n)
+	for i := 0; i < n; i++ {
+		plays[i] = play{
+			URI:      "p" + string(rune('0'+i)),
+			PlayedAt: base.Add(-time.Duration(i) * time.Hour),
+		}
+	}
+	return plays
+}
+
+func TestHistoryLabels(t *testing.T) {
+	t.Run("no current song: every entry numbered", func(t *testing.T) {
+		plays := testPlays(3)
+		got := historyLabels(plays, "")
+		want := []string{"-1", "-2", "-3"}
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("historyLabels(_, \"\") = %v, want %v", got, want)
+		}
+	})
+
+	t.Run("current song is the newest entry: it's labeled now, rest shift", func(t *testing.T) {
+		plays := testPlays(3) // p0, p1, p2
+		got := historyLabels(plays, "p0")
+		want := []string{"now", "-1", "-2"}
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("historyLabels(_, %q) = %v, want %v", "p0", got, want)
+		}
+	})
+
+	t.Run("current song matches several leading entries: all labeled now", func(t *testing.T) {
+		plays := []play{
+			{URI: "p0"}, {URI: "p0"}, {URI: "p1"},
+		}
+		got := historyLabels(plays, "p0")
+		want := []string{"now", "now", "-1"}
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("historyLabels = %v, want %v", got, want)
+		}
+	})
+
+	t.Run("current song appears again further back: only the leading run is skipped", func(t *testing.T) {
+		plays := []play{
+			{URI: "p0"}, {URI: "p1"}, {URI: "p0"},
+		}
+		got := historyLabels(plays, "p0")
+		want := []string{"now", "-1", "-2"}
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("historyLabels = %v, want %v", got, want)
+		}
+	})
+
+	t.Run("current song isn't in history at all: every entry numbered", func(t *testing.T) {
+		plays := testPlays(2)
+		got := historyLabels(plays, "not-in-history")
+		want := []string{"-1", "-2"}
+		if !reflect.DeepEqual(got, want) {
+			t.Errorf("historyLabels = %v, want %v", got, want)
+		}
+	})
+
+	t.Run("empty history", func(t *testing.T) {
+		got := historyLabels(nil, "p0")
+		if len(got) != 0 {
+			t.Errorf("historyLabels(nil, _) = %v, want empty", got)
+		}
+	})
+}
+
+func TestSelectHistoryPlay(t *testing.T) {
+	plays := testPlays(3) // p0 (newest), p1, p2
+
+	t.Run("no current song: -1 is the newest", func(t *testing.T) {
+		p, eligible, ok := selectHistoryPlay(plays, "", 1)
+		if !ok || p.URI != "p0" {
+			t.Errorf("selectHistoryPlay(_, \"\", 1) = (%+v, %v), want p0/true", p, ok)
+		}
+		if eligible != 3 {
+			t.Errorf("eligible = %d, want 3", eligible)
+		}
+	})
+
+	t.Run("current song skipped: -1 is the next one back", func(t *testing.T) {
+		p, eligible, ok := selectHistoryPlay(plays, "p0", 1)
+		if !ok || p.URI != "p1" {
+			t.Errorf("selectHistoryPlay(_, %q, 1) = (%+v, %v), want p1/true", "p0", p, ok)
+		}
+		if eligible != 2 {
+			t.Errorf("eligible = %d, want 2", eligible)
+		}
+	})
+
+	t.Run("n beyond available history", func(t *testing.T) {
+		_, eligible, ok := selectHistoryPlay(plays, "", 10)
+		if ok {
+			t.Error("ok = true, want false for an out-of-range n")
+		}
+		if eligible != 3 {
+			t.Errorf("eligible = %d, want 3", eligible)
+		}
+	})
+
+	t.Run("empty history", func(t *testing.T) {
+		_, eligible, ok := selectHistoryPlay(nil, "", 1)
+		if ok || eligible != 0 {
+			t.Errorf("selectHistoryPlay(nil, _, 1) = (eligible=%d, ok=%v), want (0, false)", eligible, ok)
 		}
 	})
 }

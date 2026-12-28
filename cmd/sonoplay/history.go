@@ -182,3 +182,53 @@ func mostRecentPlay(db *sql.DB, excludeURI string) (p play, ok bool, err error) 
 	}
 	return p, true, nil
 }
+
+// historyLabels assigns a display/selector label to each entry in plays
+// (ordered newest-first, as returned by listPlays), used by both
+// 'history' (to display) and "play -N" (to select, see
+// selectHistoryPlay): any leading run of entries whose URI matches
+// currentURI - i.e. the song actually playing right now, if known - is
+// labeled "now" instead of being numbered, the same adjustment "like
+// --last" makes (see mostRecentPlay's excludeURI) so that "-1" always
+// means the most recent song that ISN'T already playing. An older play
+// of that same song further back in plays still gets a normal number,
+// since only the leading run is skipped. currentURI == "" (nothing
+// known to be playing) numbers every entry normally. The returned
+// slice is 1:1 with plays, in the same order.
+func historyLabels(plays []play, currentURI string) []string {
+	labels := make([]string, len(plays))
+	skippingCurrent := currentURI != ""
+	n := 0
+	for i, p := range plays {
+		if skippingCurrent && p.URI == currentURI {
+			labels[i] = "now"
+			continue
+		}
+		skippingCurrent = false
+		n++
+		labels[i] = fmt.Sprintf("-%d", n)
+	}
+	return labels
+}
+
+// selectHistoryPlay returns the entry in plays labeled "-n" by
+// historyLabels (n must be >= 1) - i.e. the nth most recent explicitly
+// played song, skipping any leading run that's the current song. ok is
+// false if there's no such entry (not enough history); eligible is the
+// total count of non-"now"-labeled entries (plays.length minus any
+// skipped leading run), so callers can report how far back history
+// actually goes when n is out of range.
+func selectHistoryPlay(plays []play, currentURI string, n int) (p play, eligible int, ok bool) {
+	labels := historyLabels(plays, currentURI)
+	want := fmt.Sprintf("-%d", n)
+	for i, label := range labels {
+		if label == "now" {
+			continue
+		}
+		eligible++
+		if label == want {
+			p, ok = plays[i], true
+		}
+	}
+	return p, eligible, ok
+}

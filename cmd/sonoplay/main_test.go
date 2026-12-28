@@ -466,7 +466,7 @@ func TestClassifyPlayArgs(t *testing.T) {
 // newTestFlagSet builds a flag.FlagSet with a representative mix of flag
 // kinds (a string flag with a long and short name sharing one variable,
 // like --yes/-y elsewhere in this codebase, and a plain bool flag) for
-// reorderArgsForFlags tests to exercise against.
+// reorderArgsForFlags / extractHistorySelector tests to exercise against.
 func newTestFlagSet() *flag.FlagSet {
 	fs := flag.NewFlagSet("test", flag.ContinueOnError)
 	fs.String("ip", "", "ip")
@@ -505,6 +505,88 @@ func TestReorderArgsForFlags(t *testing.T) {
 			got := reorderArgsForFlags(newTestFlagSet(), c.args)
 			if !reflect.DeepEqual(got, c.want) && !(len(got) == 0 && len(c.want) == 0) {
 				t.Errorf("reorderArgsForFlags(%v) = %v, want %v", c.args, got, c.want)
+			}
+		})
+	}
+}
+
+func TestExtractHistorySelector(t *testing.T) {
+	cases := []struct {
+		name      string
+		args      []string
+		wantN     int
+		wantRest  []string
+		wantFound bool
+		wantErr   bool
+	}{
+		{"no selector", []string{"foo.mp3"}, 0, []string{"foo.mp3"}, false, false},
+		{"empty args", nil, 0, nil, false, false},
+		{"bare -1", []string{"-1"}, 1, nil, true, false},
+		{"multi-digit -23", []string{"-23"}, 23, nil, true, false},
+		{"-0 is not a valid selector (no leading zero allowed)", []string{"-0"}, 0, []string{"-0"}, false, false},
+		{"selector among other args, extracted", []string{"foo.mp3", "-1"}, 1, []string{"foo.mp3"}, true, false},
+		{"selector before a flag and its value", []string{"-1", "--db", "x.db"}, 1, []string{"--db", "x.db"}, true, false},
+		{"flag value that looks like a selector isn't mistaken for one", []string{"--db", "-1"}, 0, []string{"--db", "-1"}, false, false},
+		{"after bare --, a -1 token is left untouched", []string{"--", "-1"}, 0, []string{"--", "-1"}, false, false},
+		{"stops at first unrecognized flag, leaving a later -1 alone", []string{"-weird", "-1"}, 0, []string{"-weird", "-1"}, false, false},
+		{"two selectors is an error", []string{"-1", "-2"}, 0, nil, false, true},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			n, rest, found, err := extractHistorySelector(newTestFlagSet(), c.args)
+			if (err != nil) != c.wantErr {
+				t.Fatalf("extractHistorySelector(%v) error = %v, wantErr %v", c.args, err, c.wantErr)
+			}
+			if err != nil {
+				return
+			}
+			if n != c.wantN || found != c.wantFound {
+				t.Errorf("extractHistorySelector(%v) = (n=%d, found=%v), want (n=%d, found=%v)", c.args, n, found, c.wantN, c.wantFound)
+			}
+			if !reflect.DeepEqual(rest, c.wantRest) && !(len(rest) == 0 && len(c.wantRest) == 0) {
+				t.Errorf("extractHistorySelector(%v) rest = %v, want %v", c.args, rest, c.wantRest)
+			}
+		})
+	}
+}
+
+func TestDecodeStoredSpotifyLink(t *testing.T) {
+	cases := []struct {
+		name          string
+		uri           string
+		wantShareType string
+		wantID        string
+		wantOK        bool
+	}{
+		{
+			name:          "spotify track link as queued by resolveSpotifyItem",
+			uri:           "x-sonos-spotify:spotify%3Atrack%3A6JvmSyXYZ123?sid=1&flags=32&sn=5",
+			wantShareType: "track",
+			wantID:        "6JvmSyXYZ123",
+			wantOK:        true,
+		},
+		{
+			name:   "plain file URL isn't a spotify link",
+			uri:    "http://host/song.mp3",
+			wantOK: false,
+		},
+		{
+			name:   "empty URI",
+			uri:    "",
+			wantOK: false,
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			shareType, id, ok := decodeStoredSpotifyLink(c.uri)
+			if ok != c.wantOK {
+				t.Fatalf("decodeStoredSpotifyLink(%q) ok = %v, want %v", c.uri, ok, c.wantOK)
+			}
+			if !ok {
+				return
+			}
+			if shareType != c.wantShareType || id != c.wantID {
+				t.Errorf("decodeStoredSpotifyLink(%q) = (%q, %q), want (%q, %q)", c.uri, shareType, id, c.wantShareType, c.wantID)
 			}
 		})
 	}
@@ -958,16 +1040,16 @@ func TestHistoryPlayLine(t *testing.T) {
 	}
 
 	t.Run("not liked", func(t *testing.T) {
-		got := historyPlayLine(p, false)
-		want := "  " + p.PlayedAt.Local().Format("2006-01-02 15:04:05") + "  John Newton - Amazing Grace (Olney Hymns)"
+		got := historyPlayLine(p, "-1", false)
+		want := "-1   " + "  " + p.PlayedAt.Local().Format("2006-01-02 15:04:05") + "  John Newton - Amazing Grace (Olney Hymns)"
 		if got != want {
 			t.Errorf("historyPlayLine(_, false) = %q, want %q", got, want)
 		}
 	})
 
 	t.Run("liked", func(t *testing.T) {
-		got := historyPlayLine(p, true)
-		want := "\u2665 " + p.PlayedAt.Local().Format("2006-01-02 15:04:05") + "  John Newton - Amazing Grace (Olney Hymns)"
+		got := historyPlayLine(p, "-1", true)
+		want := "-1   " + "\u2665 " + p.PlayedAt.Local().Format("2006-01-02 15:04:05") + "  John Newton - Amazing Grace (Olney Hymns)"
 		if got != want {
 			t.Errorf("historyPlayLine(_, true) = %q, want %q", got, want)
 		}
