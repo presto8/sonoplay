@@ -2789,6 +2789,84 @@ func runSkip(name string, args []string, skip func(ip string) error) {
 	}
 }
 
+// runAgain implements "again": immediately play the track right before
+// the current one in the queue, interrupting whatever's currently
+// playing.
+//
+// This deliberately does NOT use the play-history database (see
+// mostRecentPlay/"like --last"): that log only contains songs
+// explicitly started one at a time via "play" (see recordExplicitPlay),
+// never ones reached by "next"/auto-advance/the Sonos app/etc, so after
+// any of those the "most recent" history row can be several real
+// tracks behind the current one - "again" would then jump back too far
+// instead of replaying the actual previous track. Reading the
+// speaker's own current queue position (GetPositionInfo's Track field)
+// and going to Track-1 is always accurate regardless of how playback
+// got to the current track.
+//
+// Unlike "prev"/"previous" (runSkip + the speaker's native UPnP
+// Previous action), which on real Sonos firmware restarts the current
+// track instead of truly going back once playback has progressed a few
+// seconds, this unconditionally jumps to the previous queue position.
+func runAgain(args []string) {
+	fs := flag.NewFlagSet("again", flag.ExitOnError)
+	fs.Usage = func() {
+		fmt.Fprintf(os.Stderr, "usage: %s again [--ip <speaker-ip>] [--db <path>]\n", os.Args[0])
+		fmt.Fprintf(os.Stderr, "\nImmediately plays the track right before the current one in the\n")
+		fmt.Fprintf(os.Stderr, "queue, interrupting whatever's currently playing.\n")
+		fmt.Fprintf(os.Stderr, "\nUnlike '%s prev'/'previous' (the speaker's own \"go back\" action),\n", os.Args[0])
+		fmt.Fprintf(os.Stderr, "which on real Sonos firmware restarts the current track instead of\n")
+		fmt.Fprintf(os.Stderr, "truly going back once playback has progressed a few seconds, this\n")
+		fmt.Fprintf(os.Stderr, "unconditionally jumps to the previous queue position.\n")
+		fmt.Fprintf(os.Stderr, "\nEach option falls back, in order: flag > env var > config file:\n")
+		fmt.Fprintf(os.Stderr, "  --ip  SONOS_SPEAKER_IP  ip\n")
+		fmt.Fprintf(os.Stderr, "  --db  SONOS_DB          db\n\n")
+		fs.PrintDefaults()
+	}
+
+	ip := fs.String("ip", firstNonEmpty(os.Getenv("SONOS_SPEAKER_IP"), cfg.IP), "speaker IP address")
+	dbFlag := fs.String("db", "", "override the play-history database path")
+	fs.Parse(args)
+
+	requireIP(fs, *ip)
+
+	pos, err := getPositionInfo(*ip)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "error:", err)
+		os.Exit(1)
+	}
+	if pos.Track <= 1 {
+		fmt.Fprintln(os.Stderr, "error: no previous track in the queue")
+		os.Exit(1)
+	}
+	index := pos.Track - 1
+
+	if err := playQueueIndex(*ip, index); err != nil {
+		fmt.Fprintln(os.Stderr, "error:", err)
+		os.Exit(1)
+	}
+
+	// Prefer the richer metadata available right after playback
+	// actually starts over a browseQueue snapshot, same as runPlay's
+	// queue-selector branch - fall back to that snapshot only if this
+	// fails.
+	var track queueTrack
+	if newPos, err := getPositionInfo(*ip); err == nil {
+		track, _ = parseDIDLItem(newPos.TrackMetaData)
+	}
+	if track.Title == "" && track.URI == "" {
+		if tracks, _, err := browseQueue(*ip, index); err == nil && index-1 < len(tracks) {
+			track = tracks[index-1]
+		}
+	}
+	recordExplicitPlay(*dbFlag, track.URI, track.Title, track.Artist, track.Album)
+	if formatted := formatTrack(track); formatted != "" {
+		fmt.Printf("playing queue item %d again: %s\n", index, formatted)
+		return
+	}
+	fmt.Printf("playing queue item %d again\n", index)
+}
+
 func runStop(args []string) {
 	fs := flag.NewFlagSet("stop", flag.ExitOnError)
 	fs.Usage = func() {
@@ -3450,6 +3528,7 @@ func printTopUsage() {
 		{"status, s", "show transport state, volume, and now playing"},
 		{"next, n", "skip to the next track"},
 		{"prev, previous, p", "skip to the previous track"},
+		{"again", "play the track right before the current one in the queue, immediately"},
 		{"stop", "stop playback"},
 	} {
 		fmt.Fprintf(os.Stderr, "  %-26s %s\n", c[0], c[1])
@@ -3507,6 +3586,8 @@ func main() {
 		runSkip(os.Args[1], os.Args[2:], nextTrack)
 	case "prev", "previous", "p":
 		runSkip(os.Args[1], os.Args[2:], previousTrack)
+	case "again":
+		runAgain(os.Args[2:])
 	case "stop":
 		runStop(os.Args[2:])
 	default:
